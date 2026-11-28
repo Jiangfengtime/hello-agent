@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Dict, Optional, Any, List
 
 from memory.base import BaseMemory, MemoryConfig, MemoryItem
-from memory.mebedding import get_text_embedder, get_dimension
+from memory.embedding import get_text_embedder, get_dimension
 from memory.storage.document_store import SQLiteDocumentStore
 from memory.storage.qdrant_store import QdrantConnectionManager
 

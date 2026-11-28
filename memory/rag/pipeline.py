@@ -8,7 +8,7 @@ import sqlite3
 import time
 import json
 
-from memory.mebedding import get_dimension, get_text_embedder
+from memory.embedding import get_dimension, get_text_embedder
 from memory.storage.qdrant_store import QdrantVectorStore
 
 
