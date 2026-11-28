@@ -166,8 +166,12 @@ class ReactAgent(Agent):
 
             # 检查是否完整
             # Finish是文本协议的结束信号, 只代表模型选择结束, 不证明答案正确.
-            if action.startswith("Finish"):
+            if action.startswith("Finish["):
                 final_answer = self._parse_action_input(action)
+                if not final_answer.strip():
+                    # 空结论不保存为成功结果，要求模型在下一步补充有效内容。
+                    self.current_history.append("Observation: Finish 的结论不能为空，请提供完整答案。")
+                    continue
                 print(f"最终答案: {final_answer}")
 
                 # 保存到历史记录
@@ -200,47 +204,65 @@ class ReactAgent(Agent):
         return final_answer
 
     def _parse_output(self, text: str) -> Tuple[Optional[str], Optional[str]]:
-        """解析LLM输出, 提取思考和行动"""
-        # 默认正则按单行匹配, 且要求冒号之后有空格; 自然语言近似格式可能解析失败
-        thought_match = re.search(r"Thought: (.*)", text)
-        action_match = re.search(r"Action: (.*)", text)
+        """分离 Thought 与第一条完整 Action，保留动作参数中的换行。"""
+        # MULTILINE 让 ^ 匹配每一行开头；空格用 [ \t]，避免误吞下一行。
+        action_header = re.search(r"^[ \t]*Action:[ \t]*", text, re.MULTILINE)
+        if not action_header:
+            return None, None
 
-        thought = thought_match.group(1) if thought_match else None # 获取Thought之后的内容
-        action = action_match.group(1) if action_match else None  # 获取Action之后的内容
+        # 思考可以跨行，但只读取 Action 标签之前的部分。
+        thought_text = text[:action_header.start()]
+        thought_match = re.search(
+            r"^[ \t]*Thought:[ \t]*(.*)", thought_text, re.MULTILINE | re.DOTALL
+        )
+        thought = thought_match.group(1).strip() if thought_match else None
+
+        # 不按行截断：Finish 的研究结论常包含多段文字和 Markdown 引用。
+        name, argument = self._parse_action(text[action_header.end():].strip())
+        action = f"{name}[{argument}]" if name is not None else None
         return thought, action
 
     def _parse_action(self, action_text: str) -> Tuple[Optional[str], Optional[str]]:
-        """
-        解析行动文本, 提取工具名称和输入
+        """解析第一条完整的 Tool[参数]，支持换行和参数内嵌套的方括号。"""
+        match = re.match(r"([\w.-]+)[ \t]*\[", action_text.strip())
+        if not match:
+            return None, None
 
-        Args:
-            action_text: Action部分的内容
-            一次回答只会调用一个Tool, 提示词里有说明: 请严格按照以下格式进行回应, 每次智能执行一个步骤
-        Returns:
-            元组
-                第一个元素: Tool名
-                第二个元素: Tool参数, 所有参数拼接在一起
-        """
-        match = re.search(r"(\w+)\[(.*)\]", action_text)
-        if match:
-            return match.group(1), match.group(2)
+        text = action_text.strip()
+        start = match.end()
+        depth = 1  # 已读到最外层 [，找到与它配对的 ] 才算动作结束。
+        quote = None
+        escaped = False
+        previous_nonspace = ""
+        for index in range(start, len(text)):
+            char = text[index]
+            if quote:
+                # JSON/字符串参数中的括号属于普通字符，不参与外层括号配对。
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+                continue
+
+            # 仅在参数/字段的起始位置识别引号，避免把 I'm 等词中的撇号当成字符串起点。
+            if char in {'"', "'"} and (not previous_nonspace or previous_nonspace in "[{,:="):
+                quote = char
+            elif char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if depth == 0:
+                    # 返回第一条闭合动作，不把模型自行生成的 Observation 或后续动作拼进参数。
+                    return match.group(1), text[start:index]
+            if not char.isspace():
+                previous_nonspace = char
+
+        # 缺少右括号通常是输出被截断；不把不完整结论当作成功答案。
         return None, None
 
     def _parse_action_input(self, action_text: str) -> str:
-        """解析行动输入"""
-        match = re.search(r"\w+\[(.*)\]", action_text)
-        return match.group(1) if match else "" # 匹配出最终的答案
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+        """复用同一套括号解析，从完整动作中提取最终答案。"""
+        _, argument = self._parse_action(action_text)
+        return argument if argument is not None else ""

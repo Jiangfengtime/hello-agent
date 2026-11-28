@@ -48,7 +48,7 @@ def demo_default_react_agent():
         name="通用助手",
         llm=HelloAgentLLM(),
         tool_registry=tool_registry,
-        max_steps=3
+        max_steps=10
     )
     task1 = "计算 15 * 23 + 45 的结果"
     print(f"\n 任务: {task1}")
@@ -79,7 +79,7 @@ def demo_research_react_agent():
         llm=HelloAgentLLM(),
         tool_registry=tool_registry,
         custom_prompt=RESEARCH_PROMPT,
-        max_steps=5
+        max_steps=10
     )
     task2 = "搜索一下最新的人工智能发展趋势"
     print(f"\n🎯 任务: {task2}")
@@ -87,8 +87,11 @@ def demo_research_react_agent():
     try:
         response = research_agent.run(task2)
         print(f"\n✅ 研究助手结果: {response}")
+        # 既可直接运行看打印，也可在调试器/测试里接收完整研究结论。
+        return response
     except Exception as e:
         print(f"❌ 错误: {e}")
+        raise  # 让真正的接口错误可见，避免仅打印后隐式返回 None。
 
 if __name__ == "__main__":
     demo_default_react_agent()

@@ -296,8 +296,8 @@ class HelloAgentLLM:
                 model=self.model,
                 messages=messages,
                 temperature=kwargs.get("temperature", self.temperature),
-                max_tokens=self.max_tokens,
-                **{k : v for k, v in kwargs.items() if k not in {"temperature", "max_tokens"}},
+                max_tokens=kwargs.get("max_tokens", self.max_tokens),
+                **{k : v for k, v in kwargs.items() if k not in ["temperature", "max_tokens"]},
             )
             # invoke 只返回首歌候选的文本; 调用房拿不到tool_calls等完整消息字段.
             return response.choices[0].message.content
