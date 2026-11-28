@@ -53,16 +53,16 @@ class Memory:
 
     def add_record(self, record_type, content: str):
         """向记忆中添加一条新纪录"""
-        self.records.append({"task": record_type, "content": content})
+        self.records.append({"type": record_type, "content": content})
         print(f"📝 记忆已更新, 新增一条 '{record_type}' 记录.")
 
     def get_trajectory(self) -> str:
         """将所有记忆记录格式化为一个连贯的字符串文本"""
         trajectory = ""
         for record in self.records:
-            if record["task"] == "execution":
+            if record["type"] == "execution":
                 trajectory += f"--- 上一轮尝试(代码) ---\n{record['content']}\n\n"
-            elif record["task"] == "reflection":
+            elif record["type"] == "reflection":
                 trajectory += f"--- 评审员反馈 ---\n{record['content']}\n\n"
         return trajectory.strip()
 
