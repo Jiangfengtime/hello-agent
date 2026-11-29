@@ -85,9 +85,96 @@ def demo_custom_reflection_agent():
         print(f"❌ 错误: {e}")
 
 
+def demo_custom_vs_default():
+    """演示自定义配置 vs 默认配置的对比"""
+    print("\n" + "="*60)
+    print("⚖️ 自定义配置 vs 默认配置对比演示")
+    print("="*60)
+
+    llm = HelloAgentLLM(timeout=180)
+
+    task = "设计一个简单的待办事项管理应用"
+
+    # 默认配置
+    print("\n--- 使用默认配置的ReflectionAgent ---")
+    default_agent = ReflectionAgent(
+        name="默认助手",
+        llm=llm,
+        max_iterations=1
+    )
+
+    print(f"🎯 任务: {task}")
+    try:
+        default_result = default_agent.run(task)
+        print(f"\n✅ 默认配置结果:\n{default_result}")
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+
+    # 自定义配置 - 产品经理专家
+    print("\n--- 使用自定义配置的产品经理专家 ---")
+    product_prompts = {
+        "initial": """
+你是一位资深的产品经理。请分析以下产品需求：
+
+需求: {task}
+
+请提供详细的产品设计方案，包括：
+1. 用户画像分析
+2. 核心功能规划
+3. 技术实现建议
+4. 商业价值评估
+""",
+        "reflect": """
+请审查以下产品设计方案的质量：
+
+# 设计需求: {task}
+# 设计方案: {content}
+
+请从以下角度评估：
+- 用户需求匹配度
+- 功能完整性和逻辑性
+- 技术实现可行性
+- 市场竞争力
+
+如果设计已经很好，请回答"无需改进"。
+""",
+        "refine": """
+请根据评审意见优化产品设计方案：
+
+# 原始需求: {task}
+# 当前方案: {last_attempt}
+# 评审意见: {feedback}
+
+请提供优化后的设计方案。
+"""
+    }
+
+    product_agent = ReflectionAgent(
+        name="产品经理",
+        llm=llm,
+        custom_prompts=product_prompts,
+        max_iterations=1
+    )
+
+    print(f"🎯 任务: {task}")
+    try:
+        custom_result = product_agent.run(task)
+        print(f"\n✅ 产品经理专家结果:\n{custom_result}")
+    except Exception as e:
+        print(f"❌ 错误: {e}")
+
+    print("\n--- 对比总结 ---")
+    print("✅ 通过自定义提示词，Agent能够：")
+    print("1. 更专业地处理特定领域的任务")
+    print("2. 提供更有针对性的分析和建议")
+    print("3. 适应不同的工作流程和输出格式")
+    print("4. 体现专业角色的思维方式")
+
+
+
 
 
 if __name__ == "__main__":
     # demo_common_reflection_agent()
-    demo_custom_reflection_agent()
-
+    # demo_custom_reflection_agent()
+    demo_custom_vs_default()
