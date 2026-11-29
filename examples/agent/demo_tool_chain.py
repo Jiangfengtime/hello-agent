@@ -1,6 +1,6 @@
 """研究工具链的真实服务测试：真实搜索、模型提取表达式、本地计算，无 mock。
 
-项目根目录运行：python -m pytest examples/agent/test_tool_chain.py -s
+项目根目录运行：python -m pytest examples/agent/demo_tool_chain.py -s
 也可直接运行模块：python -m examples.agent.test_tool_chain
 搜索依赖网络和本地 .env 中的服务配置。
 """
