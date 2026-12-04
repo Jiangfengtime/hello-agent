@@ -44,9 +44,9 @@ class BaseMemory(ABC):
     定义所有记忆类型通用接口和行为
     """
 
-    def __init__(self, config: MemoryConfig,  storage_backend = None):
+    def __init__(self, config: MemoryConfig, storage_backend = None):
         self.config = config
-        self.storage_backend = storage_backend
+        self.storage = storage_backend
         self.memory_type = self.__class__.__name__.lower().replace("memory", "")
 
     @abstractmethod

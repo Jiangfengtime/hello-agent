@@ -115,13 +115,34 @@ class DatabaseConfig(BaseModel):
             logger.error(f"❌ Qdrant连接验证失败")
 
         # 验证Neo4j配置
-        # try:
-        #     from memory.storage.neo4j_store import QdrantVectorStore
-        #     qdrant_store = QdrantVectorStore(**self.get_qdrant_config())
-        #     results['qdrant'] = qdrant_store.health_check()
-        #     logger.info(f"✅ Qdrant连接验证: {'成功' if results['qdrant'] else '失败'}")
-        # except Exception as e:
-        #     results['qdrant'] = False
-        #     logger.error(f"❌ Qdrant连接验证失败")
+        try:
+            from memory.storage.neo4j_store import Neo4jGraphStore
+            neo4j_store = Neo4jGraphStore(**self.get_neo4j_config())
+            results['neo4j'] = neo4j_store.health_check()
+            logger.info(f"✅ Neo4j连接验证: {'成功' if results['neo4j'] else '失败'}")
+        except Exception as e:
+            results['neo4j'] = False
+            logger.error(f"❌ Neo4j连接验证失败: {e}")
+        return results
+
+
+# 全局配置实例
+db_config = DatabaseConfig.from_env()
+
+def get_database_config() -> DatabaseConfig:
+    """获取数据库配置"""
+    return db_config
+
+def update_database_config(**kwargs) -> None:
+    """更新数据库配置"""
+    global db_config
+
+    if "qdrant" in kwargs:
+        db_config.qdrant = QdrantConfig(**kwargs['qdrant'])
+
+    if "neo4j" in kwargs:
+        db_config.neo4j = Neo4jConfig(**kwargs['neo4j'])
+
+    logger.info("✅ 数据库配置已更新")
 
 
