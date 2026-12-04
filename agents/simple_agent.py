@@ -274,7 +274,7 @@ class SimpleAgent(Agent):
             return response
 
         # 迭代处理, 支持多轮工具调用
-        current_iteration = 0;
+        current_iteration = 0
         final_response = ''
 
         while current_iteration < max_tool_iterations:

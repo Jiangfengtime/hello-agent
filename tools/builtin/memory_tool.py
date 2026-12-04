@@ -286,7 +286,7 @@ class MemoryTool(Tool):
 
 
     @tool_action(name="memory_search", description="搜索相关记忆")
-    def _search_search(
+    def _search_memory(
             self,
             query: str,
             limit: int = 5,
