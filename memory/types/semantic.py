@@ -149,7 +149,7 @@ class SemanticMemory(BaseMemory):
             from ..storage.qdrant_store import QdrantConnectionManager
             qdrant_config = db_config.get_qdrant_config() or {}
             qdrant_config['vector_size'] = get_dimension()
-            self.vector_store = QdrantConnectionManager.get_store(**qdrant_config)
+            self.vector_store = QdrantConnectionManager.get_instance(**qdrant_config)
             logger.info("✅ Qdrant向量数据库初始化完成")
 
             # 初始化Neo4j图数据库
@@ -353,7 +353,7 @@ class SemanticMemory(BaseMemory):
             query_embedding = self.embedding_model.encode(query)
 
             # 构建过滤条件
-            where_filter = {'memory_type', 'semantic'}
+            where_filter = {'memory_type': 'semantic'}
             if user_id:
                 where_filter['user_id'] = user_id
 
@@ -378,6 +378,7 @@ class SemanticMemory(BaseMemory):
 
         except Exception as e:
             logger.error(f"❌ Qdrant向量搜索失败: {e}")
+            return []
 
     def _graph_search(self, query: str, limit: int, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Neo4j图搜索"""

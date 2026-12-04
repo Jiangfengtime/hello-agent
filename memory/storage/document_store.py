@@ -374,7 +374,7 @@ class SQLiteDocumentStore(DocumentStore):
         conn.commit()
         return cursor.rowcount > 0
 
-    def remove_memory(self, memory_id: str) -> bool:
+    def delete_memory(self, memory_id: str) -> bool:
         """删除记忆"""
         conn = self._get_connection()
         cursor = conn.cursor()

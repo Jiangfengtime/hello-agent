@@ -143,7 +143,7 @@ class MemoryManager:
                         min_importance=min_importance,
                         user_id=self.user_id,
                     )
-                    all_results.append(type_results)
+                    all_results.extend(type_results)
                 except Exception as e:
                     logger.warning(f"检索{memory_type} 记忆时出错: {e}")
                     continue

@@ -50,7 +50,7 @@ class Neo4jConfig(BaseModel):
     """Neo4j图数据库配置"""
 
     # 连接配置
-    url: str = Field(default="bolt://localhost:7687", description="Neo4j连接URI")
+    uri: str = Field(default="bolt://localhost:7687", description="Neo4j连接URI")
     username: str = Field(default="neo4j", description="用户名")
     password: str = Field(default="hello-agents-password", description="密码")
     database: str = Field(default="neo4j", description="数据库名称")

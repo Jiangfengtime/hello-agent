@@ -16,7 +16,7 @@ try:
     from qdrant_client import QdrantClient
     from qdrant_client.http import models
     from qdrant_client.http.models import (
-        Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue, VectorsConfig
+        Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue
 )
     QDRANT_AVAILABLE = True
 except ImportError:
@@ -177,7 +177,7 @@ class QdrantVectorStore:
                     hnsw_cfg = None
                 self.client.create_collection(
                     collection_name=self.collection_name,
-                    vectors_config=VectorsConfig(
+                    vectors_config=VectorParams(
                         size=self.vector_size,
                         distance=self.distance
                     ),
@@ -495,8 +495,8 @@ class QdrantVectorStore:
         try:
             collection_info = self.client.get_collection(self.collection_name)
             info = {
-                "name": collection_info.name,
-                "vectors_count": collection_info.vector_count,
+                "name": self.collection_name,
+                "vectors_count": collection_info.vectors_count,
                 "indexed_vectors_count": collection_info.indexed_vectors_count,
                 "points_count": collection_info.points_count,
                 "segments_count": collection_info.segments_count,

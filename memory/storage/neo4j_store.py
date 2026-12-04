@@ -26,7 +26,7 @@ class Neo4jGraphStore:
             database: str = "neo4j",
             max_connection_lifetime: int = 3600,
             max_connection_pool_size: int = 50,
-            collection_acquisition_timeout: int = 60,
+            connection_acquisition_timeout: int = 60,
             **kwargs
     ):
         """
@@ -39,7 +39,7 @@ class Neo4jGraphStore:
             database: 数据库名称
             max_connection_lifetime: 最大连接生命周期(秒)
             max_connection_pool_size: 最大连接池大小
-            collection_acquisition_timeout: 连接获取超时(秒)
+            connection_acquisition_timeout: 连接获取超时(秒)
             **kwargs:
         """
         if not NEO4J_AVAILABLE:
@@ -55,7 +55,7 @@ class Neo4jGraphStore:
         self._initialize_driver(
             max_connection_lifetime=max_connection_lifetime,
             max_connection_pool_size=max_connection_pool_size,
-            collection_acquisition_timeout=collection_acquisition_timeout,
+            connection_acquisition_timeout=connection_acquisition_timeout,
         )
 
         # 创建索引
