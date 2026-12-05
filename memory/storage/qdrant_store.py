@@ -404,7 +404,7 @@ class QdrantVectorStore:
                 result = {
                     "id": hit.id,
                     "score": hit.score,
-                    "metadata": hit.metadata or {}
+                    "metadata": hit.payload or {}
                 }
                 results.append(result)
 

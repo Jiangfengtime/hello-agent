@@ -224,7 +224,7 @@ class SQLiteDocumentStore(DocumentStore):
         cursor = conn.cursor()
 
         # 确保用户存在
-        cursor.execute("INSET OR IGNORE INTO users(id, name) values (?, ?)", (memory_id, user_id))
+        cursor.execute("INSERT OR IGNORE INTO users(id, name) values (?, ?)", (user_id, user_id))
 
         # 插入记忆
         cursor.execute("""
@@ -312,7 +312,7 @@ class SQLiteDocumentStore(DocumentStore):
 
         cursor.execute(f"""
             SELECT id, user_id, content, memory_type, timestamp, importance, properties, created_at
-            FROM memories WHERE {where_clause}
+            FROM memories {where_clause}
             ORDER BY importance DESC, timestamp DESC
             LIMIT ?
         """, params + [limit])
