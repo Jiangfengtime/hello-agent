@@ -13,7 +13,17 @@ MODEL = os.getenv("ANTHROPIC_MODEL")
 
 client = Anthropic(base_url=BASE_URL, auth_token=API_KEY)
 
-SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act, don't explain."
+
+ENVIRONMENT_PROMPT = (
+    "Windows: the bash tool runs through cmd.exe; use cmd.exe syntax, not Unix"
+    "Bash or PowerShell sync"
+    if os.name == "nt"
+    else "Unix-like: the bash tool runs the system shell"
+)
+
+
+SYSTEM = (f"You are a coding agent at {os.getcwd()}. Environment: {ENVIRONMENT_PROMPT}. "
+          "Use bash to solve tasks. Act, don't explain.")
 
 TOOLS: list[ToolParam] = [
     {
@@ -65,19 +75,19 @@ def agent_loop(messages: list):
             "content": response.content
         })
 
-        if response.stop_reason != 'tool_use':
+        tool_calls = [block for block in response.content if block.type == 'tool_use']
+        if not tool_calls:
             return
 
         results = []
-        for tool_block in response.content:
-            if tool_block.type == 'tool_use':
-                output = run_bash(str(tool_block.input['command']))
-                print(output[:200])
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tool_block.id,
-                    "content": output
-                })
+        for tool_block in tool_calls:
+            output = run_bash(str(tool_block.input['command']))
+            print(output[:200])
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": tool_block.id,
+                "content": output
+            })
         messages.append({"role": "user", "content": results})
 
 
@@ -88,7 +98,7 @@ if __name__ == "__main__":
     history = []
     while True:
         try:
-            query = input("请输入您的问题>>")
+            query = input("请输入您的问题>>").strip()
         except (EOFError, KeyboardInterrupt):
             break
         if query.strip().lower() in ('q', 'quit', 'exit'):
@@ -99,7 +109,7 @@ if __name__ == "__main__":
         response_content = history[-1]["content"]
         if isinstance(response_content, list):
             for block in response_content:
-                if hasattr(block, 'text'):
+                if getattr(block, 'type', None) == 'text':
                     print(block.text)
 
         print()

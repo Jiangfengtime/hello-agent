@@ -17,7 +17,15 @@ MODEL = os.getenv("ANTHROPIC_MODEL")
 
 client = Anthropic(base_url=BASE_URL, auth_token=API_KEY)
 
-SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks. Act, don't explain."
+ENVIRONMENT_PROMPT = (
+    "Windows: the bash tool runs through cmd.exe; use cmd.exe syntax, not Unix"
+    "Bash or PowerShell sync"
+    if os.name == "nt"
+    else "Unix-like: the bash tool runs the system shell"
+)
+
+SYSTEM = (f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
+          "Use tools to solve tasks. Act, don't explain.")
 
 def safe_path(p: str) -> Path:
     """ safe_path() 方法是为了把文件操作限制在指定工作目录及其子目录内，防止访问工作目录之外的文件。"""
@@ -36,7 +44,7 @@ def run_bash(command: str) -> str:
         r = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True,
            text=True, errors="replace", timeout=120)
         out = (r.stdout + r.stderr).strip()
-        return out[:5000] if out else "(no output)"
+        return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
         return "Error: Timeout(120s)"
 
@@ -72,13 +80,19 @@ def run_edit(path: str, old_text: str, new_text: str) -> str:
     except Exception as e:
         return f"Error: {e}"
 
-
-TOOL_HANDLERS = {
-    "bash": lambda **kw: run_bash(kw["command"]),
-    "read_file": lambda **kw: run_read(kw["path"], kw.get("limit")),
-    "write_file": lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file": lambda **kw: run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-}
+def run_glob(pattern: str) -> str:
+    import glob as g
+    try:
+        matches = sorted({
+            match for match in g.glob(pattern, root_dir=WORKDIR, recursive=True)
+            if (WORKDIR / match).resolve().is_relative_to(WORKDIR)
+        })
+        shown = matches[:200]
+        if len(matches) > 200:
+            shown.append("... (more matches omitted; narrow the pattern)")
+        return "\n".join(shown) if shown else "(no matches)"
+    except Exception as e:
+        return f"Error: {e}"
 
 TOOLS: List[ToolParam] = [
     {
@@ -128,8 +142,23 @@ TOOLS: List[ToolParam] = [
             },
             "required": ["path", "old_text", "new_text"],
         }
+    },
+    {
+        "name": "glob",
+        "description": "Find files matching a glob pattern; matches recursively.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+            },
+            "required": ["pattern"],
+        }
     }
 ]
+
+
+TOOL_HANDLERS = {"bash": run_bash, "read_file": run_read,
+    "write_file":run_write, "edit_file":run_edit, "glob":run_glob}
 
 def agent_loop(messages: list):
     while True:
@@ -139,19 +168,23 @@ def agent_loop(messages: list):
 
         messages.append({ "role": "assistant", "content": response.content})
 
-        if response.stop_reason != 'tool_use':
+        tool_calls = [
+            block for block in response.content if block.type == 'tool_use'
+        ]
+
+        if not tool_calls:
             return
+
         results = []
-        for tool_block in response.content:
-            if tool_block.type == 'tool_use':
-                handler = TOOL_HANDLERS.get(tool_block.name)
-                output = handler(**tool_block.input) if handler else f"Unknown tool: {tool_block.name}"
-                print(f"> {tool_block.name}: {output[:200]}")
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tool_block.id,
-                    "content": output,
-                })
+        for tool_block in tool_calls:
+            handler = TOOL_HANDLERS.get(tool_block.name)
+            output = handler(**tool_block.input) if handler else f"Unknown tool: {tool_block.name}"
+            print(f"> {tool_block.name}: {output[:200]}")
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": tool_block.id,
+                "content": output,
+            })
         messages.append({ "role": "user", "content": results})
 
 
@@ -162,7 +195,7 @@ if __name__ == "__main__":
     history = []
     while True:
         try:
-            query = input("请输入您的问题>>")
+            query = input("请输入您的问题>>").strip()
         except (EOFError, KeyboardInterrupt):
             break
         if query.strip().lower() in ('q', 'quit', 'exit'):
@@ -171,9 +204,8 @@ if __name__ == "__main__":
         history.append({"role": "user", "content": query})
         agent_loop(history)
         response_content = history[-1]["content"]
-        if isinstance(response_content, list):
-            for block in response_content:
-                if hasattr(block, 'text'):
-                    print(block.text)
+        for block in response_content:
+            if getattr(block, 'type', None) == 'text':
+                print(block.text)
 
         print()
