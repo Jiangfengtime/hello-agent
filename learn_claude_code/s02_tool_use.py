@@ -20,7 +20,9 @@ client = Anthropic(base_url=BASE_URL, auth_token=API_KEY)
 SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks. Act, don't explain."
 
 def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
+    """ safe_path() 方法是为了把文件操作限制在指定工作目录及其子目录内，防止访问工作目录之外的文件。"""
+    path = (WORKDIR / p).resolve() # .resolve()：解析成绝对路径
+    # is_relative_to: 判断path是否在WORKDIR目录下.
     if not path.is_relative_to(WORKDIR):
         raise ValueError(f"Path escapes workspace: {p}")
     return path
