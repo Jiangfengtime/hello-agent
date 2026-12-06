@@ -99,10 +99,6 @@ def safe_path(p: str) -> Path:
     return path
 
 def run_bash(command: str) -> str:
-    dangerous = ['rm -rf /', 'sudo', 'shutdown', 'reboot', '> /dev/']
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
-
     try:
         r = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True,
            text=True, errors="replace", timeout=120)
@@ -217,6 +213,17 @@ TOOLS: List[ToolParam] = [
                 "new_text": {"type": "string"},
             },
             "required": ["path", "old_text", "new_text"],
+        }
+    },
+    {
+        "name": "glob",
+        "description": "Find files matching a glob pattern; matches recursively.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+            },
+            "required": ["pattern"],
         }
     },
     {
