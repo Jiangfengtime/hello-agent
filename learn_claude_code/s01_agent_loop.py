@@ -78,13 +78,13 @@ def agent_loop(messages: list):
                     "tool_use_id": tool_block.id,
                     "content": output
                 })
-        messages.append({
-            "role": "user",
-            "content": results
-        })
+        messages.append({"role": "user", "content": results})
 
 
 if __name__ == "__main__":
+    print("s01: Agent Loop")
+    print("Enter a question, press Enter to send. Type q/quit/exit to quit.")
+
     history = []
     while True:
         try:
