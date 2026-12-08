@@ -153,7 +153,7 @@ BASE_TOOLS: List[ToolParam] = [
     },
     {
         "name": "glob",
-        "description": "Find files matching a glob pattern; matches recursively.",
+        "description": "Find files matching a glob pattern; ** matches recursively.",
         "input_schema": {
             "type": "object",
             "properties": {
