@@ -69,6 +69,7 @@ def _stop_process_group(process: subprocess.Popen):
         time.sleep(0.05)
 
 def _stop_all_shell_processes():
+    # 锁内复制进程列表，锁外等待进程结束，避免清理期间长时间占用登记进程的锁。
     with _shell_process_lock:
         processes = list(_shell_processes)
     for process in processes:
@@ -85,6 +86,7 @@ signal.signal(signal.SIGTERM, _handle_termination_signal)
 def _run_bash_process(command: str) -> tuple[str, int | None]:
     process = None
     try:
+        # 在 POSIX 上让 Shell 建立独立会话，清理时可以按进程组向它和同组子进程发信号。
         popen_kwargs = {} if os.name == "nt" else {"start_new_session": True}
         #
         process = subprocess.Popen(
@@ -98,6 +100,7 @@ def _run_bash_process(command: str) -> tuple[str, int | None]:
         )
         with _shell_process_lock:
             _shell_processes.add(process)
+        # Popen 创建进程后就返回，communicate 会在调用它的线程中等待结束并读取两路输出。
         stdout, stderr = process.communicate(timeout=120)
         output = (stdout + stderr).strip()
         return (output[:50000] if output else "(no output)"), process.returncode
@@ -106,6 +109,7 @@ def _run_bash_process(command: str) -> tuple[str, int | None]:
     except OSError as error:
         return f"Error: {type(error).__name__}: {error}", None
 
+    # 即使因超时或异常提前返回，也会先进入 finally 清理进程和登记信息。
     finally:
         if process is not None:
             _stop_process_group(process)
@@ -124,6 +128,7 @@ def _format_bash_result(output: str, exit_code: int | None) -> str:
 
 
 def run_bash(command: str, run_in_background: bool = False) -> str:
+    # 前台调用会在当前线程等待。是否另开线程由 execute_tool 在进入这里之前决定。
     return _format_bash_result(*_run_bash_process(command))
 
 
@@ -373,6 +378,7 @@ class BackgroundManager:
         if not isinstance(command, str) or not command.strip():
             raise ValueError("Bash command cannot be empty")
 
+        # 分配编号和登记 running 状态在同一把锁内完成，启动线程前任务记录就已就绪。
         with self._lock:
             self._counter += 1
             task_id = f"bg_{self._counter:04d}"
@@ -395,6 +401,7 @@ class BackgroundManager:
         try:
             # 启动线程
             thread.start()
+        # 线程没能启动时撤销登记，避免留下永远处于 running 状态的任务。
         except Exception:
             with self._lock:
                 self.tasks.pop(task_id, None)
@@ -404,6 +411,7 @@ class BackgroundManager:
 
     def _run(self, task_id: str, command: str):
         try:
+            # 等待命令期间不持有管理器锁，主线程仍可提交任务或收集其他任务的结果。
             output, exit_code = _run_bash_process(command)
             result = _format_bash_result(output, exit_code)
             status = "completed" if exit_code == 0 else "failed"
@@ -411,6 +419,7 @@ class BackgroundManager:
             result = f"Error: {type(e).__name__}: {e}"
             status = "failed"
 
+        # 在同一个临界区内更新状态、写入结果并登记完成编号，收集方不会读到半更新的记录。
         with self._lock:
             task = self.tasks.get(task_id)
             if task is None:
@@ -423,6 +432,7 @@ class BackgroundManager:
     def collect(self) -> list[str]:
         with self._lock:
             ready = []
+            # 按完成通知的入队顺序取出结果，同时移除对应记录，下一次收集不会重复投递。
             for task_id in self._ready:
                 task = self.tasks.pop(task_id, None)
                 result = self.results.pop(task_id, "")
@@ -430,6 +440,7 @@ class BackgroundManager:
                     ready.append((task_id, task, result))
             self._ready.clear()
 
+        # 释放锁后再拼接通知，发给模型的摘要最多包含结果的前 500 个字符。
         notifications = []
         for task_id, task, result in ready:
             notifications.append(
@@ -450,6 +461,7 @@ background_results = BACKGROUND.results
 
 # 判断是否允许后台执行
 def should_run_background(tool_name: str, tool_input: dict) -> bool:
+    # 只有 bash 显式传入布尔值 True 才走后台分支，字符串 "true" 不满足条件。
     return (
         tool_name == 'bash'
         and tool_input.get('run_in_background') is True
@@ -467,10 +479,12 @@ def inject_background_results(messages: list) -> int:
     if not notifications:
         return 0
 
+    # 启动时已经回传过 tool_result，完成通知作为补充文本发送，避免重复响应同一个调用 ID。
     blocks = [{"type": "text", "text": item} for item in notifications]
     if messages and messages[-1].get("role") == "user":
         content: str = messages[-1].get("content", "")
 
+        # 如果最新消息已包含工具结果，就把通知追加在这些结果之后。
         if isinstance(content, list):
             content.extend(blocks)
         else:
@@ -496,6 +510,7 @@ def execute_tool(block) -> str:
         try:
             # 允许后台运行的工具
             task_id = start_background_task(block)
+            # 这里立即回传任务编号，表示已启动。最终成功与否要等后台线程拿到退出码。
             output = (
                 f"[Background task {task_id} started] "
                 "The result will be collected on a later turn."
@@ -512,6 +527,7 @@ def execute_tool(block) -> str:
 
 def agent_loop(messages: list, active_request: str):
     while True:
+        # 每次请求模型前才收集已完成的任务。若程序正在等用户输入，后台完成不会主动唤醒它。
         inject_background_results(messages)
         response = client.messages.create(
             model=MODEL, system=SYSTEM, messages=messages,

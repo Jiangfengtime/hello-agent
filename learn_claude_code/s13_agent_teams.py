@@ -31,6 +31,7 @@ TASKS_ROOT = TASKS_DIR.resolve()
 TASK_ID_PATTERN = re.compile(r"^task_[0-9a-f]{8}$")
 task_lock = threading.RLock()
 TASK_LOCK_PATH = TASKS_DIR / ".lock"
+# 每个线程各自记录进入任务锁的层数，另一个线程不会继承当前线程的嵌套深度。
 _task_store_state = threading.local()
 
 # 保存 Agent 正在处理的任务和目录
@@ -49,6 +50,7 @@ def task_store_lock():
     with task_lock:
         # getattr(对象, 属性名称, 默认值): 表示尝试获取对象的属性，如果属性不存在就返回默认值。
         depth = getattr(_task_store_state, "depth", 0)
+        # 例如 claim_task 内部还会调用 save_task，同一线程再次进入时复用外层的文件锁。
         if depth == 0:
             TASKS_DIR.mkdir(parents=True, exist_ok=True)
             handle = TASK_LOCK_PATH.open("a+", encoding="utf-8")
@@ -59,6 +61,7 @@ def task_store_lock():
             _task_store_state.handle = handle
         _task_store_state.depth = depth + 1
         try:
+            # 这里把执行权交给调用方的 with 代码块，锁仍然持有。离开该块时自动恢复并执行 finally。
             yield
         finally:
             # 减少锁的嵌套深度
@@ -76,6 +79,7 @@ def advance_assignment_version(owner: str):
     with task_lock:
         # ① 当前Agent的版本号 +1
         assignment_versions[owner] = assignment_versions.get(owner, 0) + 1
+        # 任务分配变化后，之前的计划审批失效。通过 globals 查找是为了兼容协作状态尚未初始化的情况。
         gates = globals().get("plan_gates")
         request_ids = globals().get("plan_request_ids")
         team = globals().get("team_lock")
@@ -180,6 +184,7 @@ def update_task(task_id: str, addBlockedBy: list[str]) -> Task:
 def save_task(task: Task):
     with task_store_lock():
         path = _task_path(task.id)
+        # 锁保护读改写过程，临时文件加原子替换让读取方看到完整的旧版本或新版本。
         temporary = path.with_name(
             f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
@@ -242,12 +247,14 @@ def _incomplete_dependencies(task: Task) -> list[str]:
 
 # 任务分配: 领取任务
 def claim_task(task_id: str, owner: str = "agent") -> str:
+    # 将检查、设置负责人和保存放在同一个临界区，两名队友同时抢任务时，后进入者会读到新状态。
     with task_store_lock():
         task = load_task(task_id) # 读取已持久化的任务。
         if task.status != 'pending':
             return f"Task {task_id} is {task.status}, cannot claim"
         if task.owner:
             return f"Task {task_id} is already owned by {task.owner}"
+        # 先查本轮的内存绑定，再查磁盘上的进行中任务，防止同一负责人同时占用两项工作。
         assignment = teammate_assignments.get(owner)
         if assignment:
             return (f"Owner {owner} must finish the current work turn for "
@@ -264,6 +271,7 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
         task.owner = owner
         task.status = "in_progress"
         save_task(task)
+        # 任务文件保存进度，内存绑定记录本轮工具应使用的目录。切换任务时一起推进分配版本。
         teammate_assignments[owner] = {"task_id": task.id, "cwd": cwd}
         advance_assignment_version(owner)
     print(f"    [claim] {task.subject} -> in_progress (owner: {owner})")
@@ -279,6 +287,7 @@ def complete_task(task_id: str, owner: str = "agent") -> str:
             return f"Task {task_id} is {task.status}, cannot complete"
         if task.owner != owner:
             return f"Task {task_id} is owned by {task.owner}, not {owner}; cannot complete"
+        # 即使持有任务，也要通过计划审批才能标记完成，防止跳过限制直接提交完成状态。
         gate = globals().get("plan_gates", {}).get(owner, "not_required")
         if gate in {"required", "pending", "rejected"}:
             return f"Task {task_id} cannot complete while plan status is {gate}"
@@ -288,8 +297,10 @@ def complete_task(task_id: str, owner: str = "agent") -> str:
             if error:
                 return f"Task {task_id} cannot complete: {error}"
             teammate_assignments[owner] = {"task_id": task.id, "cwd": cwd}
+        # 完成状态先落盘，目录绑定保留到工作轮次结束，让这一轮剩余的工具仍能使用原目录。
         task.status = "completed"
         save_task(task)
+        # 此处会列出所有带依赖且现在可领取的任务，也可能包含此前就已满足条件的任务。
         unblocked = [t.subject for t in list_tasks()
              if t.status == 'pending' and t.blockedBy and can_start(t.id)]
 
@@ -370,6 +381,7 @@ def _registered_worktree(name: str) -> tuple[Path | None, str | None]:
         return None, error
     if path not in entries:
         return None, f"worktree '{name}' is not registered with Git"
+    # 除了检查目录是否存在于 Git 登记表，还要核对它检出的分支，防止在错误分支上工作。
     expected_branch = f"refs/heads/{_worktree_branch(name)}"
     if entries[path].get("branch") != expected_branch:
         return None, (f"worktree '{name}' is not registered on expected "
@@ -387,6 +399,7 @@ def assignment_cwd(owner: str) -> Path:
     with task_lock:
         assignment = teammate_assignments.get(owner)
         task = _owner_in_progress(owner)
+        # 进程重启后内存映射可能为空，可以从持久化的进行中任务重建当前目录绑定。
         if task and (not assignment or assignment.get("task_id") != task.id):
             cwd, error = task_worktree_cwd(task)
             if error:
@@ -401,6 +414,7 @@ def assignment_cwd(owner: str) -> Path:
         cwd, error = task_worktree_cwd(task)
         if error:
             raise ValueError(error)
+        # 本轮目录与领取时不一致就报错，避免后续工具悄悄切换到另一个工作区。
         if cwd.resolve() != Path(assignment["cwd"]).resolve():
             raise ValueError(f"Assignment ced changed for task {task.id}")
         return cwd
@@ -414,6 +428,7 @@ def release_completed_assignment(owner: str) -> bool:
         task = load_task(str(assignment["task_id"]))
         if task.status != 'completed' or task.owner != owner:
             return False
+        # 正常收尾只清除已完成任务的内存绑定，磁盘上的 completed 状态和负责人保持不变。
         teammate_assignments.pop(owner, None)
         advance_assignment_version(owner)
         if owner in globals().get("plan_gates", {}):
@@ -432,6 +447,7 @@ def release_teammate_assignment(owner: str):
                 # 将未完成的任务退回任务池
                 task.status = "pending"
                 task.owner = None
+                # 退回的是任务领取状态，已写入工作目录的代码不会随之回滚。
                 save_task(task)
         finally:
             # 清除Agent与任务的绑定关系
@@ -471,6 +487,7 @@ def create_worktree(name: str, task_id: str) -> str:
             return f"Error: Task {task_id} does not exist"
         # ② 校验任务状态
         task = load_task(task_id)
+        # 在任务被领取之前绑定目录，避免队友执行到一半时切换工作位置。
         if task.status != 'pending' or task.owner is not None:
             return f"Error: Task {task_id} must be pending and unowned"
         if task.worktree:
@@ -480,6 +497,7 @@ def create_worktree(name: str, task_id: str) -> str:
         if path.exists():
             return f"Error: Worktree path already exists: {path}"
 
+        # WORKDIR 必须恰好是 Git 仓库根目录，从仓库内的子目录启动也可能在这里失败。
         ok, root = run_git(['rev-parse', '--show-toplevel'])
         if not ok or Path(root).resolve() != WORKDIR.resolve():
             return f"Error: Working directory must be the root of a Git repository"
@@ -500,9 +518,11 @@ def create_worktree(name: str, task_id: str) -> str:
 
         # ③ 创建 Git Worktree
         # 相当于: git worktree add -b wt/backend .worktrees/backend HEAD
+        # HEAD 指向当前提交，新目录初始内容来自该提交，原目录里尚未提交的修改不会自动复制。
         ok, result = run_git(['worktree', 'add', '-b', branch, str(path), "HEAD"])
 
         if not ok:
+            # Git 报错后分别检查目录、登记记录和分支，部分创建成功时保留现场供人工处理。
             entries, registry_error = _registered_worktrees()
             branch_exists, _ = run_git(['show-ref', '--verify', '-quiet', f'refs/heads/{branch}'])
             artifacts = []
@@ -523,6 +543,7 @@ def create_worktree(name: str, task_id: str) -> str:
                 )
             return f"Git error: {result}"
 
+        # Git 操作与任务文件写入是两个独立步骤，后者失败时工作树可能已存在但还未绑定。
         try:
             # ④ 将工作目录绑定到任务
             task.worktree = name
@@ -548,9 +569,11 @@ def remove_worktree(name: str, discard_changes: bool = False) -> str:
         if not bound:
             return f"Error: Worktree '{name}' not bound to any task"
         active = [task for task in bound if task.status != 'completed']
+        # 注意 active 为空时才会进入此分支，此时访问 active[0] 会越界。
         if not active:
             return (f"Error: Worktree '{name}' is bound to active task "
                     f"{active[0].id}; complete it before removal")
+        # 任务已完成时，本轮仍可能有工具在使用该目录，因此还要检查内存绑定。
         leased = [owner for owner, assignment in teammate_assignments.items()
                   if Path(assignment['cwd']).resolve() == path.resolve()]
         if leased:
@@ -573,6 +596,7 @@ def remove_worktree(name: str, discard_changes: bool = False) -> str:
         if not ok:
             return f"Git error: {result}"
 
+        # Git 移除工作目录后再清除任务文件里的绑定，分支仍保留在仓库中。
         try:
             for task in bound:
                 task.worktree = None
@@ -769,6 +793,7 @@ def run_get_task(task_id: str) -> str:
         return f"Error: Task {task_id} not found"
 
 
+# 主 Agent 在任务表里使用 owner="agent"，在消息总线里使用收件人名称 "lead"。
 def run_claim_task(task_id: str) -> str:
     try:
         return claim_task(task_id, owner="agent")
@@ -799,6 +824,7 @@ def is_valid_agent_name(name: str) -> bool:
 class MessageBus:
     def __init__(self):
         self._lock = threading.RLock()
+        # 条件变量和收件箱读写共用一把锁，让检查邮箱与进入等待的过程相互衔接。
         self._changed = threading.Condition(self._lock)
 
     # 获取指定 Agent 的邮箱路径
@@ -832,6 +858,7 @@ class MessageBus:
             "ts": time.time(),
             "metadata": metadata or {}
         }
+        # 先将一条 JSON 消息追加到收件人的文件，再通知等待线程。通知本身不携带正文。
         with self._changed:
             MAILBOX_DIR.mkdir(parents=True, exist_ok=True)
             with self._path(to_agent).open("a", encoding="utf-8") as handle:
@@ -853,12 +880,15 @@ class MessageBus:
 
     # 等待消息到达
     def wait_for_messages(self, agent: str, timeout: float | None = None) -> list[dict]:
+        # 用单调时钟计算总截止时间，其他队友的通知即使频繁唤醒本线程，也不会重置超时。
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._changed:
+            # 所有收件人共用条件变量，被唤醒后还要确认自己的收件箱确实有消息。
             while not self.peek(agent):
                 remaining = (None if deadline is None else deadline - time.monotonic())
                 if remaining is not None and remaining <= 0:
                     return []
+                # wait 在等待期间释放锁，允许发送方写入消息，返回前会重新获取这把锁。
                 self._changed.wait(remaining)
             return self._read_unlocked(agent)
 
@@ -872,6 +902,7 @@ active_teammates: dict[str, str] = {}
 # 保存计划审批状态
 plan_gates: dict[str, str] = {}
 
+# 每个队友只记录当前等待的审批编号，具体请求及处理结果保存在 pending_requests 中。
 plan_request_ids: dict[str, str] = {}
 team_lock = threading.RLock()
 
@@ -884,6 +915,7 @@ class ProtocolState:
     target: str
     status: str
     payload: str
+    # 同一任务可能被退回后再次领取，任务 ID 加分配版本才能区分两次工作的审批。
     work_version: int | None = None
     task_id: str | None = None
     created_at: float = field(default_factory=time.time)
@@ -906,6 +938,7 @@ def match_response(response_type: str, request_id: str, approve: bool, from_agen
         if not state: #  请求不存在, 则返回False
             print(f"    [protocol] unknown request_id: {request_id}")
             return False
+        # 由原请求决定允许的响应类型。例如关闭请求只能由 shutdown_response 确认。
         expected = {
             "shutdown": "shutdown_response",
             "plan_approval": "plan_approval_response",
@@ -916,6 +949,7 @@ def match_response(response_type: str, request_id: str, approve: bool, from_agen
         if from_agent != state.target or to_agent != state.sender: # 发送方和接收方如果不匹配, 返回false
             print(f"    [protocol] {request_id} responder mismatch")
             return False
+        # 只允许待处理请求变更一次状态，迟到的重复回执不会推翻已经记录的决定。
         if state.status != "pending":
             print(f"    [protocol] {request_id} already {state.status}")
             return False
@@ -940,6 +974,7 @@ def consume_lead_inbox() -> list[dict]:
                 from_agent=msg.get("from", ""),
                 to_agent=msg.get("to", "")
             )
+    # 返回整批消息供主模型阅读。匹配响应负责更新协议状态，这里没有按匹配结果过滤消息。
     return msgs
 
 def format_team_events(msgs: list[dict]) -> str:
@@ -974,6 +1009,7 @@ def _teammate_submit_plan(from_name: str, plan: str) -> str:
             if plan_gates.get(from_name) == "pending":
                 return "A plan is already waiting for review."
             request_id = new_request_id()
+            # 提交计划时保存任务和版本的快照，Lead 审批和队友接收决定时都会核对它们。
             pending_requests[request_id] = ProtocolState(
                 request_id=request_id,
                 type="plan_approval",
@@ -984,6 +1020,7 @@ def _teammate_submit_plan(from_name: str, plan: str) -> str:
                 work_version=work_version,
                 task_id=task_id
             )
+            # 先登记等待状态再发消息，Lead 收到计划时就能按 request_id 找到请求。
             plan_gates[from_name] = "pending"
             plan_request_ids[from_name] = request_id
             active_teammates[from_name] = "waiting_approval"
@@ -998,11 +1035,13 @@ def _teammate_submit_plan(from_name: str, plan: str) -> str:
 
 def _run_teammate_tool(name: str, block, handlers: dict) -> str:
     gate = plan_gates.get(name, "not_required")
+    # 计划审批限制 Bash 和文件修改，等待审批期间仍可发送消息或查看任务。
     if block.name in {"bash", "write_file", "edit_file"}:
         if gate != 'approved':
             if gate != "not_required":
                 return (f"Blocked: plan status is {gate}. Submit or revise the "
                         "plan and wait for approval before changing the workspace.")
+        # 后台队友不直接向终端提问，需要人工确认的操作会收到提示，交由 Lead 处理。
         blocked = check_permission(block, prompt_user=False)
         if blocked:
             return blocked
@@ -1048,6 +1087,7 @@ def apply_plan_response(name: str, msg: dict) -> tuple[bool, str]:
         )
 
         if not valid:
+            # 返回值中的布尔值表示回执是否有效。有效回执也可以是拒绝，实际决定保存在 state.status 中。
             return False, "[Ignored plan response: request mismatch]"
         plan_gates[name] = state.status # 将审批状态更新为 approved 或 rejected
         active_teammates[name] = "working" # 将子 Agent 恢复为工作状态
@@ -1079,6 +1119,7 @@ def apply_shutdown_request(name: str, msg: dict) -> tuple[bool, str]:
             return False, "[Ignored shutdown request: request mismatch]"
         # 更新Agent状态
         active_teammates[name] = "stopping"
+    # 校验成功时第二项是回执要带回的请求 ID，失败时第二项是忽略消息的原因。
     return True, request_id
 
 def _teammate_send_message(from_name: str, to: str, content: str) -> str:
@@ -1113,6 +1154,7 @@ def claim_next_task(name: str) -> Task | None:
         if teammate_assignments.get(name) or _owner_in_progress(name):
             return None
     for task in scan_unclaimed_tasks():
+        # 扫描只得到候选项，其他队友可能抢先领取，因此真正领取时还要在锁内重新检查。
         result = claim_task(task.id, owner=name)
         if result.startswith("Claimed "):
             return load_task(task.id)
@@ -1134,6 +1176,7 @@ class TeammateRuntime:
             "delivers your final text to Lead. Use send_message only for "
             "intermediate coordination, and address the coordinator as 'lead'."
         )
+        # 每名队友有独立的对话列表。同一队友后续领取新任务时会继续使用这份历史。
         self.messages = [{"role": "user", "content": prompt}]
         if task_id:
             task = load_task(task_id)
@@ -1147,6 +1190,7 @@ class TeammateRuntime:
                 "\n\n[Plan required] Submit a plan and wait for lead approval "
                 "before changing files or using bash."
             )
+        # 绑定方法和 lambda 固定了队友身份，模型调用工具时无需自行填写消息发送人或任务负责人。
         self.handlers = {
             "bash": self.bash,
             "read_file": self.read,
@@ -1161,6 +1205,7 @@ class TeammateRuntime:
         }
 
     def current_cwd(self) -> tuple[Path | None, str | None]:
+        # 没有任务也能通过对话和消息协作，使用这组工作区工具之前必须先取得任务绑定。
         if self.name not in teammate_assignments:
             return None, "Error: Claim a Task before using workspace tools."
         try:
@@ -1239,12 +1284,14 @@ class TeammateRuntime:
                 continue
             work_messages.append(f"[Message from {msg['from']}] {msg['content']}")
 
+        # 把同批普通消息和审批通知合并为一条输入，交给下一次模型请求一起处理。
         if work_messages:
             self.messages.append({"role": "user", "content": "\n".join(work_messages)})
         return False
 
     def work(self) -> str:
         # 检查收件箱: 如果是true, 则关闭子Agent
+        # 关闭请求只在检查邮箱时生效，正在进行的模型请求或工具调用不会被消息强制中断。
         if self.handle_index(BUS.read_inbox(self.name)):
             return "stop"
         with team_lock:
@@ -1267,6 +1314,7 @@ class TeammateRuntime:
         ]
         if tool_calls:
             results = []
+            # 本批工具依次运行，全部结果写回后才回到 run 循环，再次检查邮箱。
             for block in tool_calls:
                 output = _run_teammate_tool(self.name, block, self.handlers)
                 results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
@@ -1275,12 +1323,14 @@ class TeammateRuntime:
 
         summary = _last_assistant_text(response.content)
         gate = plan_gates.get(self.name, "not_required")
+        # 无工具调用时运行时会自动向 Lead 发送最终文本，等待审批时暂缓发送。
         if gate != "pending" and summary:
             BUS.send(self.name, "lead", summary, "result")
         if gate == "pending":
             with team_lock:
                 active_teammates[self.name] = "waiting_approval"
         else:
+            # 回复结束并不代表任务已完成。若队友没有调用 complete_task，未完成的任务会退回任务池。
             release_teammate_assignment(self.name)
             with team_lock:
                 active_teammates[self.name] = "idle"
@@ -1320,6 +1370,7 @@ class TeammateRuntime:
 
             # 将任务追加到上下文
             cwd = assignment_cwd(self.name)
+            # 新任务以追加消息的方式进入现有上下文，之前任务的对话仍然保留。
             self.messages.append({
                 "role": "user",
                 "content": (
@@ -1334,8 +1385,10 @@ class TeammateRuntime:
 
     def run(self):
         try:
+            # work 的返回值驱动线程循环。continue 直接进入下一轮，idle 等待新工作，stop 退出。
             state = "continue"
             while state != "stop":
+                # 空闲时收到有效关闭请求，wait_for_work 返回 False，跳出循环后同样执行 finally。
                 if state == "idle" and not self.wait_for_work():
                     break
                 state = self.work()
@@ -1358,6 +1411,7 @@ class TeammateRuntime:
                     )
                 except Exception:
                     pass
+            # 删除运行登记后，同名队友可以再次创建。线程会在 run 返回时自然结束。
             with team_lock:
                 active_teammates.pop(self.name, None)
                 plan_gates.pop(self.name, None)
@@ -1398,10 +1452,12 @@ def spawn_teammate_thread(
         if any(existing.casefold() == name.casefold() for existing in active_teammates):
             return f"Teammate '{name}' already exists"
         #
+        # 在锁内先占用名称，再尝试领取任务，防止同时创建两名同名队友。
         active_teammates[name] = "working"
         plan_gates[name] = "required" if require_plan else "not_required"
         assignment_versions[name] = 0
 
+    # 传入 ID 表示领取已经存在的任务，省略时直接按 prompt 开始，不会自动创建任务文件。
     if task_id:
         try:
             # 领取初始任务
@@ -1409,6 +1465,7 @@ def spawn_teammate_thread(
         except (FileNotFoundError, ValueError) as e:
             claimed = f"Error: {e}"
         if not claimed.startswith("Claimed "):
+            # 初始任务领取失败时撤销刚才的队友登记，此时后台线程尚未启动。
             with team_lock:
                 active_teammates.pop(name, None)
                 plan_gates.pop(name, None)
@@ -1418,12 +1475,14 @@ def spawn_teammate_thread(
     # 创建 Agent 运行环境
     runtime = TeammateRuntime(name, role, prompt, task_id, require_plan)
     # 创建后台线程: 线程启动后执行run方法
+    # target 接收绑定方法 runtime.run，省略括号让新线程启动后再调用它。
     thread = threading.Thread(target=runtime.run, daemon=True)
     with team_lock:
         # 保存线程
         teammate_threads[name] = thread
     # 启动线程
     thread.start()
+    # 这里没有 join 等待，Lead 先拿到启动结果，队友后续通过邮箱交回工作结果。
     print(f"    [teammate] {name} spawned as {role}")
     assigned = f" for {task_id}" if task_id else " without an initial Task"
     return (
@@ -1469,6 +1528,7 @@ def run_request_shutdown(teammate: str) -> str:
         return f"Teammate '{teammate}' is not active"
     with team_lock:
         request_id = new_request_id()
+        # 先登记 pending 请求再发出关闭通知，收到对应回执后由 Lead 消费消息并更新请求状态。
         pending_requests[request_id] = ProtocolState(
             request_id=request_id,
             type="shutdown",
@@ -1514,12 +1574,14 @@ def run_review_plan(request_id: str, approve: bool, feedback: str = "") -> str:
             return f"Request {request_id} is not a plan"
         if state.status != "pending":
             return f"Request {request_id} already {state.status}"
+        # 即使是同名队友发来的计划，只要任务或分配版本变化，旧审批就不能再生效。
         if (state.work_version != work_version or state.task_id != task_id):
             return f"Request {request_id} belongs to an earlier assignment"
         if plan_request_ids.get(state.sender) != request_id:
             return f"Request {request_id} is not the current plan"
         state.status = "approved" if approve else "rejected"
     content = feedback or ("Plan approved." if approve else "Revise the plan and submit it again.")
+    # Lead 记录决定后通过邮箱发送回执，队友读取并校验回执后才更新自己的执行权限。
     BUS.send(
         "lead",
         state.sender,
@@ -1926,6 +1988,7 @@ def execute_tool(block) -> str:
     if blocked:
         return str(blocked)
 
+    # 例如模型返回 spawn_teammate 时，这里取到 run_spawn_teammate，再用模型提供的参数启动队友。
     handler = TOOL_HANDLERS.get(block.name)
     try:
         output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
@@ -1963,6 +2026,7 @@ def agent_loop(messages: list):
         tool_calls = [
             block for block in response.content if block.type == 'tool_use'
         ]
+        # 结束本轮 Lead 对话后回到事件监听，已经启动的队友线程可以继续运行。
         if not tool_calls:
             # 解除绑定: 只有任务已经完成，才解除绑定。
             release_completed_assignment("agent")
@@ -1972,6 +2036,7 @@ def agent_loop(messages: list):
         results = []
         for block in tool_calls:
             print(f"> {block.name}")
+            # 本轮只同步等待工具函数返回。创建队友工具返回的是启动状态，最终结果会在后续轮次送达。
             output = execute_tool(block)
             print(output[:300])
             results.append({
@@ -1987,6 +2052,7 @@ def print_last_assistant_message(history: list):
     # 从主 Agent 的历史消息 history 中获取最后一条消息，提取其中所有文本类型的内容，并打印到控制台。
     if not history:
         return
+    # SDK 的正常回复使用对象属性，模型调用异常时上面构造的错误消息使用字典键。
     for block in history[-1].get("content", []):
         if getattr(block, "type", None) == "text":
             print(block.text)
@@ -2012,12 +2078,14 @@ def wait_for_cli_event() -> tuple[str, str | None]:
         if BUS.peek("lead"):
             if prompt_visible:
                 print()
+            # wake 只通知外层读取收件箱，此处没有消费消息，多名队友的消息可以一起处理。
             return "wake", None
         # ② 打印用户输入提示，只打印一次
         if not prompt_visible:
             print("s13 >> ", end="", flush=True)
             prompt_visible = True
         # ③ 监听用户输入，最多等待0.25秒
+        # 超时后 readable 为空，循环会重新检查邮箱，避免一直阻塞在键盘输入上。
         readable, _, _ = select.select([sys.stdin], [], [], 0.25)
         # ④ 如果用户输入了内容
         if readable:
@@ -2054,12 +2122,14 @@ if __name__ == "__main__":
             inbox = consume_lead_inbox()
             if not inbox:
                 continue
+            # 把团队事件合并为一条 user 消息，Lead 能结合已有对话继续推理，无需用户再次输入。
             history.append({"role": "user", "content": format_team_events(inbox)})
             print(f"[wake: {len(inbox)} team event(s) -> new turn]")
 
         agent_loop(history)
         print_last_assistant_message(history)
 
+        # 之前见过活跃队友、现在全部退出且没有未读消息时才打印一次，随后清除标记。
         if active_teammates:
             had_teammates = True
         elif had_teammates and not BUS.peek("lead"):

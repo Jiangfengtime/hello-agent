@@ -45,6 +45,7 @@ class Task:
     description: str
     status: str
     owner: str | None
+    # 保存前置任务的 ID。例如 D 依赖 B 和 C，两个 ID 都放在 D 的 blockedBy 中。
     blockedBy: list[str]
 
 class TaskStore:
@@ -60,6 +61,7 @@ class TaskStore:
         return root
 
     def _path(self, task_id: str, create_root: bool = False) -> Path:
+        # 先校验 ID 格式，再拼接文件名。创建和读取任务必须遵守同一套命名规则。
         if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
             raise ValueError(f"Invalid task id: {task_id!r}")
 
@@ -82,6 +84,7 @@ class TaskStore:
 
         self._root(create=True)
 
+        # token_hex(4) 将 4 个随机字节编码为 8 个十六进制字符。
         for _ in range(100):
             task = Task(
                 id=f"task_{secrets.token_hex(4)}",
@@ -93,6 +96,7 @@ class TaskStore:
             )
 
             try:
+                # 独占创建可以防止覆盖已有任务。遇到重名时抛出的是 FileExistsError，下面未捕获它。
                 with self._path(task.id, create_root=True).open(
                     "x", encoding="utf-8"
                 ) as handle:
@@ -110,12 +114,14 @@ class TaskStore:
 
     # 这个方法用于判断：task_id 是否直接或间接依赖 target_id
     def _depends_on(self, task_id: str, target_id: str) -> bool:
+        # 用列表当栈，从当前任务出发沿 blockedBy 向前查找，直到找到目标或用完所有路径。
         pending = [task_id]
         visited = set()
         while pending:
             current = pending.pop()
             if current == target_id:
                 return True
+            # 多条依赖路径可能汇合到同一个任务，访问过就跳过，避免反复读文件。
             if current in visited:
                 continue
             visited.add(current)
@@ -131,6 +137,7 @@ class TaskStore:
         task = self.load(task_id)
         if task.status != "pending" or task.owner is not None:
             raise ValueError(f"Task {task_id} dependencies can only be updated while pending and unowned")
+        # 利用字典键唯一且保留插入顺序的特性，对这次传入的依赖去重。
         dependencies = list(dict.fromkeys(add_blocked_by))
         for dependency in dependencies:
             if dependency == task_id:
@@ -138,8 +145,10 @@ class TaskStore:
             if not self.exists(dependency):
                 raise ValueError(f"Dependency {dependency} does not exist")
 
+            # 若要让 B 依赖 A，先从 A 反向检查能否沿依赖找到 B，能找到就会形成环。
             if dependency not in task.blockedBy and self._depends_on(dependency, task_id):
                 raise ValueError(f"Dependency cycle detected: {task_id} -> {dependency}")
+        # 全部校验通过才追加新依赖，已有依赖和任务状态都保留。
         task.blockedBy.extend(
             dependency for dependency in dependencies if dependency not in task.blockedBy
         )
@@ -154,6 +163,7 @@ class TaskStore:
     # 根据任务id加载任务内容
     def load(self, task_id: str) -> Task:
         data = json.loads(self._path(task_id).read_text(encoding="utf-8"))
+        # ** 将 JSON 字段按名称传给数据类构造函数，重新得到可访问属性的 Task 对象。
         task = Task(**data)
         if task.id != task_id:
             raise ValueError(f"Task file Id don't match: {task_id}")
@@ -192,12 +202,14 @@ def incomplete_dependencies(task: Task) -> list[str]:
         try:
             if load_task(dependency).status != "completed":
                 incomplete.append(dependency)
+        # 找不到前置任务或其内容无效时，仍视为未完成，避免提前放行。
         except (FileNotFoundError, ValueError):
             incomplete.append(dependency)
     return incomplete
 
 
 def can_start(task_id: str) -> bool:
+    # 这里只判断前置条件，能否领取还需要由 claim_task 检查任务自身的状态。
     return not incomplete_dependencies(load_task(task_id))
 
 
@@ -213,6 +225,7 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
         return f"Blocked by: {dependencies}"
     task.owner = owner
     task.status = "in_progress"
+    # 落盘的是负责人和进度等任务信息，重启后能查到状态，执行到哪一行并不会保存。
     TASKS.save(task)
 
     print(f"    [claim] {task.subject} -> in_progress (owner={owner})")
@@ -228,6 +241,7 @@ def complete_task(task_id: str, owner: str = "agent") -> str:
         return f"Task {task_id} is {task.status}, cannot complete"
     if task.owner != owner:
         return f"Task {task_id} is owned by {task.owner}, not {owner}"
+    # 先记录本来就可以开始的任务，稍后和完成当前任务后的结果做比较。
     ready_before = {
         candidate.id
         for candidate in list_tasks()
@@ -237,6 +251,7 @@ def complete_task(task_id: str, owner: str = "agent") -> str:
     }
     task.status = "completed"
     TASKS.save(task)
+    # 只报告这次新解锁的任务。若 D 还依赖未完成的 C，完成 B 后 D 仍然被阻塞。
     unblocked = [
         candidate.subject for candidate in list_tasks()
         if candidate.status == 'pending'
@@ -322,6 +337,7 @@ def run_create_task(subject: str, description: str = "") -> str:
 # 更新任务间的依赖关系
 def run_update_task(task_id: str, addBlockedBy: list[str]) -> str:
     task = update_task(task_id, addBlockedBy)
+    # 这里打印的是本次传入的依赖，完整依赖保存在返回的 task.blockedBy 中。
     dependencies = ", ".join(addBlockedBy) or "(none)"
     print(f"    [update] {task.subject} blockedBy: {dependencies}")
 
@@ -625,6 +641,7 @@ def agent_loop(messages: list):
             return
 
         results = []
+        # 即使多个任务同时满足领取条件，这个循环仍按顺序调用工具，没有自动并行调度。
         for block in tool_calls:
             output = execute_tool(block)
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})

@@ -160,11 +160,14 @@ HOOKS = {
 }
 
 def register_hook(event: str, callback):
+    # 注册时只保存函数引用，同一个事件可以按顺序挂接多个回调。
     HOOKS[event].append(callback)
 
 def trigger_hook(event: str, *args):
+    # 不同事件携带的参数不同，例如执行前传工具调用，执行后还会传执行结果。
     for callback in HOOKS[event]:
         result = callback(*args)
+        # 只有 None 会继续执行下一个回调，False 也会在这里提前返回。
         if result is not None:
             return result
     return None
@@ -195,6 +198,7 @@ def permission_hook(block):
         reason = check_deny_list(command)
         if reason:
             print(f"    {reason}")
+            # 注意下方用 if blocked 判断是否拦截。返回 False 会停止回调链，但工具仍会执行。
             return False
 
         if contains_destructive_command(command) or any(kw in command for kw in DESTRUCTIVE):
@@ -230,6 +234,7 @@ def context_inject_hook(query: str):
 
 
 def summary_hook(messages: list):
+    # 统计整个会话中回传的 tool_result 块，包含被拒绝后回传的结果。
     tool_count = sum(1 for m in messages
         for b in (m.get("content") if isinstance(m.get("content"), list) else [])
         if isinstance(b, dict) and b.get("type") == "tool_result")
@@ -237,6 +242,7 @@ def summary_hook(messages: list):
     return None
 
 register_hook("UserPromptSubmit", context_inject_hook)
+# 权限检查排在日志之前，前者提前返回时，后者看不到这次调用。
 register_hook("PreToolUse", permission_hook)
 register_hook("PreToolUse", log_hook)
 register_hook("PostToolUse", large_output_hook)
@@ -254,14 +260,17 @@ def agent_loop(messages: list):
             block for block in response.content if block.type == 'tool_use'
         ]
         if not tool_calls:
+            # 模型没有请求工具时先触发 Stop，让回调有机会补充需要继续处理的内容。
             force = trigger_hook("Stop", messages)
             if force:
+                # 将回调返回的提示当作下一条输入，继续当前循环，无需用户再次键入。
                 messages.append({"role": "user", "content": force})
                 continue
             return
 
         results = []
         for tool_block in tool_calls:
+            # 钩子在查找处理函数之前执行，返回非空拦截理由时直接构造工具结果。
             blocked = trigger_hook("PreToolUse", tool_block)
             if blocked:
                 results.append({
@@ -274,6 +283,7 @@ def agent_loop(messages: list):
             handler = TOOL_HANDLERS.get(tool_block.name)
             output = handler(**tool_block.input) if handler else f"Unknown tool: {tool_block.name}"
 
+            # 执行后钩子可以检查输出，这里忽略它的返回值，仍将原输出交给模型。
             trigger_hook("PostToolUse", tool_block, output)
 
             results.append({

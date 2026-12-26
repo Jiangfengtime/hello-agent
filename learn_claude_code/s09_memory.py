@@ -80,6 +80,7 @@ def memory_slug(name: str) -> str:
     return slug or "memory"
 
 def memory_path(filename: str, allow_index: bool = False) -> Path:
+    # 只接受文件名，再检查解析后的路径，避免通过子目录或符号链接访问记忆目录之外的文件。
     if Path(filename).name != filename:
         raise ValueError(f"Invalid memory filename: {filename}")
     if filename in MEMORY_INDEX.name and not allow_index:
@@ -103,6 +104,7 @@ def _normalize_memory_text(value: str) -> str:
 def should_store_memory(candidate: dict, existing: list[dict]) -> bool:
     if not isinstance(candidate, dict):
         return False
+    # 抽取阶段允许标注当前任务的信息，写入长期记忆时只保留 persistent。
     if candidate.get("scope") != "persistent":
         return False
     if candidate.get("type") not in MEMORY_TYPES:
@@ -114,6 +116,7 @@ def should_store_memory(candidate: dict, existing: list[dict]) -> bool:
     if not name or not description or not body:
         return False
 
+    # 合并名称、简介和正文后做子串匹配，任一字段含临时用语都会过滤掉整条记录。
     candidate_text = _normalize_memory_text(f"{name}\n{description}\n{body}")
     if any(marker in candidate_text for marker in TEMPORARY_MEMORY_MARKERS):
         return False
@@ -121,6 +124,7 @@ def should_store_memory(candidate: dict, existing: list[dict]) -> bool:
     slug = memory_slug(name)
     normalized_description = _normalize_memory_text(description)
     normalized_body = _normalize_memory_text(body)
+    # 文件名、简介、正文任一项重复就跳过，比较前已对空白和大小写做规范化处理。
     for memory in existing:
         if memory_slug(str(memory.get("name", ""))) == slug:
             return False
@@ -132,6 +136,7 @@ def should_store_memory(candidate: dict, existing: list[dict]) -> bool:
 
 
 def memory_document(name: str, mem_type: str, description: str, body: str) -> str:
+    # 文件头保存便于检索的元数据，分隔线之后的 Markdown 正文记录完整细节。
     metadata = yaml.safe_dump(
         {"name": name, "description": description, "type": mem_type},
         sort_keys=False,
@@ -152,6 +157,7 @@ def write_memory_file(name: str, mem_type: str, description: str, body: str) -> 
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     path = memory_path(f"{memory_slug(name)}.md")
     path.write_text(memory_document(name, mem_type, description, body), encoding="utf-8")
+    # 保存后从磁盘重建索引，使下一轮系统提示能列出新记忆。
     rebuild_memory_index()
     return path
 
@@ -159,6 +165,7 @@ def rebuild_memory_index() -> None:
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     lines = []
     for path in sorted(MEMORY_DIR.glob("*.md")):
+        # 索引本身也是 Markdown 文件，扫描时需要排除它，避免索引收录自己。
         if path.name == MEMORY_INDEX.name:
             continue
         try:
@@ -230,6 +237,7 @@ def message_text(message: dict) -> str:
 
 def extract_json_array(text: str) -> list:
     decoder = json.JSONDecoder()
+    # 从每个左方括号尝试解码，允许模型在 JSON 数组前后附带说明或代码围栏。
     for position, character in enumerate(text):
         if character != "[":
             continue
@@ -243,6 +251,7 @@ def extract_json_array(text: str) -> list:
 
 def recent_user_text(messages: list, max_turns: int = 3) -> str:
     turns = []
+    # 倒序找到最近几条有文字的用户消息，再恢复时间顺序作为检索条件。
     for message in reversed(messages):
         if message.get("role") != "user":
             continue
@@ -264,6 +273,7 @@ def keyword_memory_selection(
     ranked = []
     for record in records:
         catalog_text = f"{record['name']} {record['description']}".lower()
+        # 每个命中的关键词贡献一分，相同分数按文件名排序，结果可复现。
         score = sum(word in catalog_text for word in words)
         if score:
             ranked.append((score, record["filename"]))
@@ -276,6 +286,7 @@ def select_relevant_memories(messages: list, max_items: int = 5) -> list[str]:
     if not records or not query:
         return []
 
+    # 给选择模型发送带编号的名称和简介，只让它返回编号，由本地程序映射到文件。
     catalog = "\n".join(
         f"{index}: {' '.join(record['name'].split())} - "
         f"{' '.join(record['description'].split())}"
@@ -300,6 +311,7 @@ def select_relevant_memories(messages: list, max_items: int = 5) -> list[str]:
         )
         selected = []
         for index in indices:
+            # 忽略越界编号，对选中的文件去重，并限制最多召回的条数。
             if isinstance(index, int) and 0 <= index < len(records):
                 filename = records[index]["filename"]
                 if filename not in selected:
@@ -309,10 +321,12 @@ def select_relevant_memories(messages: list, max_items: int = 5) -> list[str]:
         return selected
 
     except Exception:
+        # 只有选择过程抛出异常才退回关键词匹配。正常返回空数组时直接结束检索。
         return keyword_memory_selection(records, query, max_items)
 
 def load_memories(messages: list) -> str:
     loaded = []
+    # 多条正文共享字符预算，排在后面的记录只能使用前面剩下的额度。
     remaining = RECALL_CHAR_LIMIT
     for filename in  select_relevant_memories(messages):
         content = read_memory_file(filename)
@@ -339,6 +353,7 @@ def build_system(relevant_memories: str = "") -> str:
             "conflicts with it."
         ),
     ]
+    # 目录提供全部记忆的简述，下面再附加本轮选中的具体内容。
     if index:
         sections.append(f"Memory catalog:\n{index}")
 
@@ -384,6 +399,7 @@ def validate_memory_record(
 
 
 def extract_memories(messages: list) -> int:
+    # 提取只使用近期对话片段，历史越长，越早的内容越可能不在此次输入中。
     dialogue = dialogue_text(messages)
     print(f"[memory-debug] extraction start: messages={len(messages)}, dialogue_chars={len(dialogue)}, directory={MEMORY_DIR}")
     if not dialogue:
@@ -412,6 +428,7 @@ def extract_memories(messages: list) -> int:
     )
 
     try:
+        # 这是回答用户之后的独立请求，负责提取候选记忆，主回答中的口头确认不能证明已写入。
         response = client.messages.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
@@ -421,6 +438,7 @@ def extract_memories(messages: list) -> int:
         raw_text = message_text({"content": response.content})
         print(f"[memory-debug] response: stop_reason={response.stop_reason}, usage={response.usage}, text_chars={len(raw_text)}")
         print(f"[memory-debug] extraction_preview={raw_text[:3000]!r}")
+        # 若模型因输出上限停止且没有返回可解析的数组，本轮不会新增记录。
         records = extract_json_array(raw_text)
         print(f"[memory-debug] parsed_records={len(records)}, existing_records={len(existing_records)}")
         candidates = []
@@ -433,6 +451,7 @@ def extract_memories(messages: list) -> int:
 
         stored = 0
         for candidate in candidates:
+            # 先校验字段格式，再用本地规则判断是否值得跨会话保存。
             if not should_store_memory(candidate, existing_records):
                 text = _normalize_memory_text(f"{candidate['name']}\n{candidate['description']}\n{candidate['body']}")
                 markers = [marker for marker in TEMPORARY_MEMORY_MARKERS if marker in text]
@@ -448,6 +467,7 @@ def extract_memories(messages: list) -> int:
                 candidate['body'],
             )
             print(f"[memory-debug] saved: name={candidate['name']!r}, type={candidate['type']}, path={path}")
+            # 立即加入去重集合，后续候选也会和本批刚保存的记录比较。
             existing_records.append(candidate)
             stored += 1
 
@@ -461,6 +481,7 @@ def extract_memories(messages: list) -> int:
 
 def consolidate_memories() -> int:
     records = list_memory_files()
+    # 记录积累到阈值后才请求模型合并相似内容，减少频繁重写。
     if len(records) < CONSOLIDATE_THRESHOLD:
         return 0
 
@@ -496,9 +517,11 @@ def consolidate_memories() -> int:
         ]
 
         slugs = [memory_slug(record['name']) for record in consolidated]
+        # 注意 str(slugs) 的长度是字符串字符数，和列表元素数比较无法判断是否重名。
         if not consolidated or len(slugs) != len(str(slugs)):
             raise ValueError("consolidation returned empty or duplicate records")
 
+        # 替换文件前在内存中保留原文，后续写入异常时用这份快照尝试恢复。
         snapshot = {
             record['filename']: memory_path(record['filename']).read_text(encoding="utf-8")
             for record in records
@@ -779,6 +802,7 @@ def execute_tool(block) -> str:
 
 
 def agent_loop(messages: list):
+    # 每次用户提问先召回一次，后续多轮工具调用沿用同一份系统提示。
     relevant_memories = load_memories(messages)
     system = build_system(relevant_memories)
 
@@ -798,6 +822,7 @@ def agent_loop(messages: list):
             if force:
                 messages.append({"role": "user", "content": force})
                 continue
+            # Stop 钩子允许结束后才提取记忆，只有实际新增了记录才尝试整理。
             if extract_memories(messages):
                 consolidate_memories()
             return

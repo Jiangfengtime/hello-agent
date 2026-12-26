@@ -158,12 +158,14 @@ TOOL_HANDLERS = {"bash": run_bash, "read_file": run_read,
 DENY_LIST = ['rm -rf /', 'sudo', 'shutdown', 'reboot', 'mkfs', 'dd if=', '> /dev/sda']
 
 def check_deny_list(command: str) -> str | None:
+    # 这里按原字符串做子串匹配，命中就返回原因，未命中才继续检查审批规则。
     for pattern in DENY_LIST:
         if pattern in command:
             return f"Blocked: '{pattern}' is on the deny list"
     return None
 
 # 门禁2: 工具规则校验, 命中校验则需用户审批
+# 正则还会检查命令分隔符后面的 rm 或 del，避免只判断整行开头。
 DESTRUCTIVE_COMMAND_WORD = re.compile(
     r"(?i)(?:^|[;&|()\n])\s*(?:rm|del)(?=\s|$|[;&|()])"
 )
@@ -171,6 +173,7 @@ DESTRUCTIVE_COMMAND_WORD = re.compile(
 def contains_destructive_command(command: str) -> bool:
     return bool(DESTRUCTIVE_COMMAND_WORD.search(command))
 
+# 每条规则用 tools 限定工具范围，用 check 检查本次参数，message 供用户审批时参考。
 PERMISSION_RULES = [
     {
         "tools": ["read_file", "write_file", "edit_file"],
@@ -186,6 +189,7 @@ PERMISSION_RULES = [
 ]
 
 def check_rules(tool_name: str, args: dict) -> str | None:
+    # 只返回第一条命中的规则，因此多条规则适用时，排列顺序决定用户看到的理由。
     for rule in PERMISSION_RULES:
         if tool_name in rule["tools"] and rule["check"](args):
             return rule["message"]
@@ -197,6 +201,7 @@ def ask_user(tool_name: str, args: dict, reason: str) -> str:
     print(f"    [permission] {reason}: ")
     print(f"    TOOL: {tool_name}({args})")
     choice = input("    Allow?[y/N] ").strip().lower()
+    # 只有明确输入 y 或 yes 才通过，直接回车默认拒绝。
     return "allow" if choice.lower() in ("y", "yes") else "deny"
 
 def check_permission(block) -> bool:
@@ -205,6 +210,7 @@ def check_permission(block) -> bool:
         reason = check_deny_list(block.input.get("command", ""))
         if reason:
             print(f"    {reason}")
+            # 直接拒绝的命令到这里就结束检查，不会再询问用户。
             return False
 
     # 工具规则校验
@@ -214,6 +220,7 @@ def check_permission(block) -> bool:
         decision = ask_user(block.name, block.input, reason)
         if decision == 'deny':
             return False
+    # 允许进入工具函数。文件工具仍会在 safe_path 中检查实际路径。
     return True
 
 
@@ -231,9 +238,11 @@ def agent_loop(messages: list):
             return
 
         results = []
+        # 一条回复里的多个调用分别审批，批准其中一个不会自动批准其他调用。
         for tool_block in tool_calls:
             print(f"    > {tool_block.name}")
             if not check_permission(tool_block):
+                # 拒绝也要回传对应 ID 的结果。下面的 continue 只跳过本次调用。
                 results.append({
                     "type": "tool_result",
                     "tool_use_id": tool_block.id,
@@ -241,6 +250,7 @@ def agent_loop(messages: list):
                 })
                 continue
 
+            # 通过检查后才会调用本地函数，模型可以根据拒绝或执行结果调整下一步。
             handler = TOOL_HANDLERS.get(tool_block.name)
             output = handler(**tool_block.input) if handler else f"Unknown tool: {tool_block.name}"
             print(f"> {tool_block.name}: {output[:200]}")

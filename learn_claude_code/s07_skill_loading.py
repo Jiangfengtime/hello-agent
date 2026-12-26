@@ -78,23 +78,29 @@ class SkillLoader:
         return metadata, body
 
     def scan(self) -> None:
+        # 重新扫描时先清空缓存，已从磁盘删除的技能不会继续出现在目录里。
         self.skills.clear()
         if not self.skills_dir.exists():
             return
 
         skills_root = self.skills_dir.resolve()
+        # 只扫描技能根目录下一级子目录中的 SKILL.md，排序让加载顺序稳定。
         for manifest in sorted(self.skills_dir.glob("*/SKILL.md")):
+            # 检查解析符号链接后的真实路径，避免从技能目录外加载文件。
             if (not manifest.is_file() or not manifest.resolve().is_relative_to(skills_root)):
                 continue
             content = manifest.read_text(encoding="utf-8")
             metadata, body = self.parse_frontmatter(content)
             raw_name = metadata.get("name")
             name = raw_name.strip() if isinstance(raw_name, str) else ""
+            # YAML 中没有可用的名称时，改用 SKILL.md 所在目录的名称。
             name = name or manifest.parent.name
             raw_description = metadata.get("description")
             description = (raw_description.strip() if isinstance(raw_description, str) else "")
+            # 缺少描述时取正文第一行，再去掉标题标记并合并多余空白。
             description = description or body.split("\n", 1)[0]
             description = " ".join(str(description).lstrip("# ").split())
+            # 用名称缓存整份原文。重名时，后扫描到的文件会覆盖前一份。
             self.skills[name] = {
                 "name": name,
                 "description": description,
@@ -102,6 +108,7 @@ class SkillLoader:
             }
 
 
+    # 系统提示只列出名称和简介，模型据此判断当前任务需要哪项技能。
     def catalog(self) -> str:
         if not self.skills:
             return "(no skills found)"
@@ -112,6 +119,7 @@ class SkillLoader:
 
 
     def load(self, name: str) -> str:
+        # 按名称读取启动时缓存的内容，包含文件头和正文，修改磁盘文件后需要重新扫描。
         skill = self.skills.get(name)
         if skill:
             return skill["content"]
@@ -119,6 +127,7 @@ class SkillLoader:
         return f"Error: Unknown skill: '{name}'. Available: {available}"
 
 
+# 启动时就读取本地文件，按需加载指的是模型何时收到完整内容。
 SKILL_LOADER = SkillLoader(SKILLS_DIR)
 
 
@@ -393,6 +402,7 @@ def agent_loop(messages: list):
         for tool_block in tool_calls:
             output = execute_tool(tool_block)
             results.append({"type": "tool_result", "tool_use_id": tool_block.id, "content": output})
+        # 如果本轮调用了 load_skill，下一次模型请求就能从工具结果中读到完整操作说明。
         messages.append({"role": "user", "content": results})
 
 

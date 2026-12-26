@@ -275,11 +275,14 @@ class CronJob:
     id: str
     cron: str
     prompt: str
+    # recurring 控制投递后是否保留计划，durable 控制重启后能否从磁盘恢复，两者独立。
     recurring: bool
     durable: bool
+    # 从入队到模型首次成功响应之间都算待确认，任务出队后这个标记仍可能为 True。
     pending_delivery: bool = False
     last_fired: str | None = None
 
+# scheduled_jobs 按 ID 保存所有计划，cron_queue 只保存已经到期、尚未取走的任务。
 scheduled_jobs: dict[str, CronJob] = {}
 cron_queue: list[CronJob] = []
 # 普通的 Lock 不支持同一个线程重复获取，会造成死锁。RLock 支持可重入，类似 Java 的 ReentrantLock。
@@ -290,8 +293,10 @@ def _cron_field_matches(field: str, value: int) -> bool:
     if field == "*":
         return True
     if field.startswith("*/"):
+        # 例如分钟字段 */15 会匹配 0、15、30、45 分，和创建任务的时刻无关。
         return value % int(field[2:]) == 0
     if "," in field:
+        # 逗号表示多个候选值，递归复用单项匹配逻辑，例如 1,3-5 会匹配 1、3、4、5。
         return any(_cron_field_matches(part.strip(), value)
                    for part in field.split(","))
 
@@ -306,6 +311,7 @@ def cron_matches(cron_expr: str, moment: datetime) -> bool:
     if len(fields) != 5:
         return False
     minute, hour, day, month, weekday = fields
+    # Python 用 0 表示周一，转换后用 0 表示周日、1 表示周一。
     cron_weekday = (moment.weekday() + 1) % 7
     if not (
         _cron_field_matches(minute, moment.minute)
@@ -316,6 +322,7 @@ def cron_matches(cron_expr: str, moment: datetime) -> bool:
 
     day_matches = _cron_field_matches(day, moment.day)
     weekday_matches = _cron_field_matches(weekday, cron_weekday)
+    # 日和星期只有一个受限时按受限项判断，两者都受限时满足任意一个即可。
     if day == "*" and weekday == "*":
         return True
     if day == "*":
@@ -326,14 +333,17 @@ def cron_matches(cron_expr: str, moment: datetime) -> bool:
 
 # 校验其中一个字段
 def _validate_cron_field(field: str, minimum: int, maximum: int) -> str | None:
+    # 校验通过返回 None，失败时返回具体原因，外层再补上字段名。
     if field == "*":
         return None
     if field.startswith("*/"):
         step = field[2:]
+        # 注意这里允许步长 0 通过，匹配 */0 时上面的取余操作会抛出除零异常。
         if not step.isdigit() or int(step) < 0:
             return f"Invalid step: {step}"
         return None
     if "," in field:
+        # 列表中的每一项都要合法，匹配时只需其中一项命中。
         for part in field.split(","):
             error = _validate_cron_field(part.strip(), minimum, maximum)
             if error:
@@ -343,6 +353,7 @@ def _validate_cron_field(field: str, minimum: int, maximum: int) -> str | None:
         start, end = field.split("-", 1)
         if not start.isdigit() or not end.isdigit():
             return f"Invalid range: {field}"
+        # 先转成整数再比较，分别检查区间方向和上下界，两个端点都包含在范围内。
         start_value, end_value = int(start), int(end)
         if start_value > end_value:
             return f"Range start is greater than end: {field}"
@@ -371,6 +382,7 @@ def validate_cron(cron_expr: str) -> str | None:
         ("day-of-week", 0, 6),
     ]
 
+    # zip 把五个输入字段按位置配对到各自的规则，例如小时的范围是 0 到 23。
     for field, (name, minimum, maximum) in zip(fields, field_rules):
         # 校验其中一个字段
         error = _validate_cron_field(field, minimum, maximum)
@@ -386,6 +398,7 @@ def save_durable_jobs():
             for job in scheduled_jobs.values()
             if job.durable
         ]
+        # 在同目录写完临时文件后再替换目标，避免读取方看到只写了一半的 JSON。
         temporary = DURABLE_PATH.with_name(
             f"{DURABLE_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
@@ -423,6 +436,7 @@ def load_durable_jobs():
                 print(f"    [cron] skipped invalid save job: {e}")
                 continue
             scheduled_jobs[job.id] = job
+            # 上次退出前已到期但还没确认的持久化任务直接回到队列，无需再次匹配时间。
             if job.pending_delivery:
                 cron_queue.append(job)
             loaded += 1
@@ -445,6 +459,7 @@ def schedule_job(cron: str, prompt: str, recurring: bool = True, durable: bool =
     if not prompt.strip():
         return "Prompt cannot be empty"
 
+    # 这里已经持有 cron_lock，保存时同一线程还会再次获取它，因此使用可重入锁。
     with cron_lock:
         job = CronJob(
             id=new_cron_id(),
@@ -472,6 +487,7 @@ def cancel_job(job_id: str) -> str:
         if job is None:
             return f"Job {job_id} not found"
 
+        # 取消时同时移除计划和队列中的待投递项，先保留原队列以便保存失败时恢复。
         previous_queue = list(cron_queue)
         scheduled_jobs.pop(job_id)
         cron_queue[:] = [queued for queued in cron_queue if queued.id != job_id]
@@ -490,6 +506,7 @@ def cancel_job(job_id: str) -> str:
 def _enqueue_due_job(job: CronJob, minute_marker: str | None = None):
     old_pending = job.pending_delivery
     old_last_fired = job.last_fired
+    # 先记录待确认状态和触发分钟，持久化成功后再让消费者看到这项任务。
     job.pending_delivery = True
     if minute_marker is not None:
         job.last_fired = minute_marker
@@ -509,6 +526,7 @@ def poll_due_jobs(moment: datetime):
     with cron_lock:
         for job in list(scheduled_jobs.values()):
             try:
+                # 前者避免积压重复投递，后者防止任务已确认后又在同一分钟内被轮询命中。
                 if job.pending_delivery or job.last_fired == minute_marker:
                     continue
                 # 判断当前时间是否满足整个表达式
@@ -522,6 +540,7 @@ def poll_due_jobs(moment: datetime):
 # 获取队列中的任务
 def consume_cron_queue() -> list[CronJob]:
     with cron_lock:
+        # 在同一把锁内复制并清空队列，取出的这一批由调用方负责确认或放回。
         jobs = list(cron_queue)
         cron_queue.clear()
     return jobs
@@ -536,6 +555,7 @@ def acknowledge_cron_jobs(jobs: list[CronJob]) -> None:
             if current is None:
                 continue
             changed.append((current, current.pending_delivery))
+            # 周期任务清除待确认标记，等待下次匹配。一次性任务从计划表移除。
             if current.recurring:
                 current.pending_delivery = False
             else:
@@ -551,6 +571,7 @@ def acknowledge_cron_jobs(jobs: list[CronJob]) -> None:
             for job in removed:
                 scheduled_jobs[job.id] = job
             for job, pending in changed:
+                # 注意这里的 pendingdelivery 与实际字段 pending_delivery 拼写不同，原标记未恢复。
                 job.pendingdelivery = pending
             queued_ids = {job.id for job in cron_queue}
             for job, _ in changed:
@@ -563,6 +584,7 @@ def restore_cron_jobs(jobs: list[CronJob]):
     with cron_lock:
         queued_ids = {job.id for job in cron_queue}
         for delivered in jobs:
+            # 恢复前再次查询计划表，避免把等待模型期间用户已取消的任务加回来。
             current = scheduled_jobs.get(delivered.id)
             if current is None:
                 continue
@@ -672,14 +694,17 @@ session_history: list = []
 
 # 调度线程循环
 def cron_scheduler_loop(stop_event: threading.Event = RUNTIME_STOP):
+    # 每秒检查一次当前时间，调度线程只负责入队，停止信号可以提前唤醒 wait。
     while not stop_event.wait(1.0):
         # 检查任务是否到期
         poll_due_jobs(datetime.now())
 
 def agent_loop(messages: list, context: dict | None = None):
     fired = consume_cron_queue()
+    # 记下添加定时提示前的历史长度，首次请求失败时只撤销本批追加的消息。
     scheduled_start = len(messages)
     for job in fired:
+        # 到期后把 prompt 包装成用户输入，交给与手动提问相同的模型和工具循环处理。
         messages.append({
             "role": "user",
             "content": f"[Scheduled] {job.prompt}"
@@ -702,6 +727,7 @@ def agent_loop(messages: list, context: dict | None = None):
 
         messages.append({"role": "assistant", "content": response.content})
 
+        # 首次收到模型回复就确认已投递，此时模型要求的工具可能还没有执行。
         if waiting_for_ack:
             try:
                 acknowledge_cron_jobs(waiting_for_ack)
@@ -726,6 +752,7 @@ def agent_loop(messages: list, context: dict | None = None):
 
 def print_latest_assistant_text(messages: list):
     for message in reversed(messages):
+        # 注意这里跳过了 assistant 消息，因此可能打印出用户输入或定时提示。
         if message.get("role") == "assistant":
             continue
         content = message.get("content", "")
@@ -750,9 +777,11 @@ def run_agent_turn_locked(user_query: str | None = None):
 # 消费到期任务
 def queue_processor_loop(stop_event: threading.Event = RUNTIME_STOP):
     while not stop_event.wait(0.2):
+        # 主线程正在处理用户输入时不阻塞等待，下一次轮询再尝试获取执行锁。
         if not has_cron_queue() or not agent_lock.acquire(blocking=False):
             continue
         try:
+            # 拿锁前后队列可能变化，手动提问触发的 agent_loop 也会取走到期任务。
             if has_cron_queue():
                 run_agent_turn_locked()
         finally:
@@ -763,6 +792,7 @@ def start_runtime_threads():
     with runtime_lock:
         if runtime_started:
             return
+        # 先恢复持久化任务，再分别启动负责检查时间和负责调用 Agent 的线程。
         load_durable_jobs()
         RUNTIME_STOP.clear()
         # 启动两个后台线程
@@ -808,6 +838,7 @@ if __name__ == "__main__":
                 break
             if query.strip().lower() in ('q', 'quit', 'exit'):
                 break
+            # 只在执行一轮对话时持锁，等待键盘输入期间后台线程也可以使用共享历史。
             with agent_lock:
                 run_agent_turn_locked(query)
     finally:

@@ -247,6 +247,7 @@ register_hooks("PostToolUse", large_output_hook)
 register_hooks("Stop", summary_hook)
 
 
+# 主、子 Agent 共用执行流程，调用方传入的 handlers 决定可以分派哪些工具。
 def execute_tool(block, handlers: dict) -> str:
     blocked = trigger_hooks("PreToolUse", block)
     if blocked:
@@ -255,26 +256,31 @@ def execute_tool(block, handlers: dict) -> str:
     handler = handlers.get(block.name)
     try:
         output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+    # 把工具异常转成模型能读取的反馈，后续循环仍有机会调整调用参数。
     except Exception as e:
         output = f"Error: {e}"
     trigger_hooks("PostToolUse", block, output)
     return str(output)
 
 
+# 子 Agent 只拿到基础工具和对应函数，无法通过 task 继续创建下一层子 Agent。
 SUB_TOOLS = list(BASE_TOOLS)
 SUB_HANDLERS = dict(BASE_HANDLERS)
 
 def extract_text(content) -> str:
     if not isinstance(content, list):
         return str(content)
+    # 注意这里比较的是 text 属性的内容，普通回答通常匹配不到，调用方会收到空摘要提示。
     return "\n".join(getattr(block, "text", "")
          for block in content if getattr(block, "text", None) == 'text')
 
 
 def run_subagent(prompt: str) -> str:
     print("[Subagent started]")
+    # 每次委派都建立独立的消息列表，子 Agent 需要的背景应写进 prompt。
     messages: list = [{"role": "user", "content": prompt}]
 
+    # 限制的是模型请求轮数，每轮仍可执行多个工具。
     for _ in range(30):
         response = client.messages.create(
             model=MODEL, system=SUB_SYSTEM, messages=messages, tools=SUB_TOOLS, max_tokens=8000
@@ -284,15 +290,18 @@ def run_subagent(prompt: str) -> str:
         tool_calls = [block for block in response.content if block.type == 'tool_use']
 
         if not tool_calls:
+            # Stop 钩子可以追加要求，让子 Agent 在返回摘要前继续工作。
             force = trigger_hooks("Stop", messages)
             if force:
                 messages.append({"role": "user", "content": force})
                 continue
             print("[Subagent done]")
+            # 只把最后一条回答的文本交回主 Agent，中间的工具记录留在局部 messages 中。
             return extract_text(response.content) or "(no summary)"
 
         results = []
         for block in tool_calls:
+            # 这里使用子 Agent 的处理函数表，工具结果只进入本次子任务的历史。
             output = execute_tool(block, SUB_HANDLERS)
             print(f"[sub] {block.name}: {output[:100]}")
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
@@ -317,6 +326,7 @@ TASK_TOOL = {
 }
 
 
+# * 展开工具列表，** 展开名称到函数的映射，只有主 Agent 额外获得 task 工具。
 TOOLS = [*BASE_TOOLS, TASK_TOOL]
 TOOL_HANDLERS = {**BASE_HANDLERS, "task": run_subagent}
 
@@ -338,6 +348,7 @@ def agent_loop(messages: list):
 
         results = []
         for block in tool_calls:
+            # task 在这里同步调用 run_subagent，主循环要等它返回后才能执行下一个工具。
             output = execute_tool(block, TOOL_HANDLERS)
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
         messages.append({"role": "user", "content": results})

@@ -38,9 +38,11 @@ SYSTEM = (
 
 class TodoManager:
     def __init__(self):
+        # 清单保存在当前进程的这个实例里，程序重启后会重新从空列表开始。
         self.items: list[dict] = []
 
     def update(self, todos: list | str) -> str:
+        # 兼容模型把数组编码成字符串的情况，先尝试 JSON，再尝试 Python 字面量。
         if isinstance(todos, str):
            try:
                todos = json.loads(todos)
@@ -55,6 +57,7 @@ class TodoManager:
         if len(todos) > 20:
             raise ValueError("Max 20 todos allowed")
 
+        # 先在临时列表中校验整批数据，任一条不合格都会保留原清单。
         validated = []
         in_progress_count = 0
         for i, todo in enumerate(todos):
@@ -71,8 +74,10 @@ class TodoManager:
                 in_progress_count += 1
             validated.append({"content": content, "status": status})
 
+        # 允许暂时没有进行中的步骤，同时进行的步骤最多一个。
         if in_progress_count > 1:
             raise ValueError("Only one task can be in_progress at a time")
+        # 每次提交都会替换整份清单，模型更新单个步骤时也需要带上其他步骤。
         self.items = validated
         return self.render()
 
@@ -84,11 +89,13 @@ class TodoManager:
             marker = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}[todo["status"]]
             lines.append(f"{marker}  {todo['content']}")
 
+        # 布尔值参与求和时 True 算 1，False 算 0，因此总和就是已完成条数。
         done = sum(todo['status'] == 'completed' for todo in self.items)
         lines.append(f"\n({done}/{len(self.items)} completed)")
         return "\n".join(lines)
 
 
+# 多轮调用共享同一个管理器，更新和展示操作访问的是同一份清单。
 TODO = TodoManager()
 
 
@@ -339,6 +346,7 @@ register_hooks("Stop", summary_hook)
 
 
 def agent_loop(messages: list):
+    # 计数器跟随本次用户提问，每次重新进入 agent_loop 都从零开始。
     rounds_since_todo = 0
     while True:
         response = client.messages.create(
@@ -360,6 +368,7 @@ def agent_loop(messages: list):
         used_todo = False
         for tool_block in tool_calls:
             blocked = trigger_hooks("PreToolUse", tool_block)
+            # 注意权限回调若返回 False，这个条件不会拦截工具。
             if blocked:
                 results.append({"type": "tool_result", "tool_use_id": tool_block.id, "content": str(blocked)})
                 continue
@@ -372,13 +381,16 @@ def agent_loop(messages: list):
 
             trigger_hooks("PostToolUse", tool_block, output)
 
+            # 这里仅按工具名记录是否调用过，即使上面捕获了更新异常也会计入。
             if tool_block.name == 'todo_write':
                 used_todo = True
 
             results.append({"type": "tool_result", "tool_use_id": tool_block.id, "content": str(output)})
 
+        # 一批工具算一轮，批次里出现过 todo_write 就清零。
         rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
 
+        # 连续三轮没有更新时给模型附加提醒，实际进度仍需模型调用 todo_write 回写。
         if rounds_since_todo >= 3:
             results.append({"type": "text", "text": "<reminder>Update your todos.</reminder>"})
             rounds_since_todo = 0
